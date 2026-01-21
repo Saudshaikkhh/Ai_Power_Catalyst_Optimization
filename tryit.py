@@ -9,6 +9,7 @@ from sklearn.preprocessing import StandardScaler, OneHotEncoder, LabelEncoder
 from sklearn.compose import ColumnTransformer
 import numpy as np
 import os
+import joblib
 
 # Change the default encoding to UTF-8
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
@@ -34,56 +35,54 @@ df['Temp'] = (df['Temp_Min'] + df['Temp_Max']) / 2
 # Combine Pressure_Min and Pressure_Max into a single Pressure column
 df['Pressure'] = (df['Pressure_Min'] + df['Pressure_Max']) / 2
 
-# Drop the old columns
-df = df.drop(columns=['Temp_Min', 'Temp_Max', 'Pressure_Min', 'Pressure_Max'])
-
-# Fill missing values in categorical columns with 'missing'
-categorical_columns = df.select_dtypes(include=['object']).columns
-df[categorical_columns] = df[categorical_columns].fillna('missing')
+# Filter for the best catalyst for each reaction + condition set
+# This ensures the model learns the optimal catalyst and removes conflicting labels
+print(f"Original dataset size: {len(df)}")
+# We sort by Performance then Selectivity descending to pick the best
+df = df.sort_values(by=['Performance', 'Selectivity'], ascending=False)
+df = df.drop_duplicates(subset=['Reactant_1', 'Reactant_2', 'Product', 'Temp', 'Pressure'])
+print(f"Filtered dataset size (best catalysts only): {len(df)}")
 
 # Define features and target
-X = df.drop(columns=['Best_Catalyst', 'Notes'])
+# REMOVE Performance, Selectivity, and Catalyst_Type from features as they are not available at inference
+X = df[['Reactant_1', 'Reactant_2', 'Product', 'Temp', 'Pressure']]
 y = df['Best_Catalyst']
+
+# Fill missing values in categorical columns with 'missing'
+categorical_columns = X.select_dtypes(include=['object']).columns
+X = X.copy()
+X[categorical_columns] = X[categorical_columns].fillna('missing')
 
 # Encode the target variable (y) into numeric labels
 label_encoder = LabelEncoder()
 y_encoded = label_encoder.fit_transform(y)
+joblib.dump(label_encoder, 'label_encoder.joblib')
 
-# Identify categorical and numeric columns
-categorical_columns = X.select_dtypes(include=['object']).columns
-numeric_columns = X.select_dtypes(include=['number']).columns
+# Identify categorical and numeric columns for preprocessing
+numeric_features = ['Temp', 'Pressure']
+categorical_features = ['Reactant_1', 'Reactant_2', 'Product']
 
 # Create a preprocessing pipeline
 preprocessor = ColumnTransformer(
     transformers=[
-        ('num', StandardScaler(), numeric_columns),
-        ('cat', OneHotEncoder(handle_unknown='infrequent_if_exist'), categorical_columns)
+        ('num', StandardScaler(), numeric_features),
+        ('cat', OneHotEncoder(handle_unknown='infrequent_if_exist'), categorical_features)
     ])
 
 # Apply preprocessing
 X_preprocessed = preprocessor.fit_transform(X)
+joblib.dump(preprocessor, 'preprocessor.joblib')
 
 # Split the data into training and validation sets
 X_train, X_val, y_train, y_val = train_test_split(X_preprocessed, y_encoded, test_size=0.2, random_state=42)
 
 # Step 2: Model Design
-class CatalystOptimizer(nn.Module):
-    def __init__(self, input_size, hidden_size, output_size):
-        super(CatalystOptimizer, self).__init__()
-        self.fc1 = nn.Linear(input_size, hidden_size)
-        self.relu = nn.ReLU()
-        self.fc2 = nn.Linear(hidden_size, output_size)
-    
-    def forward(self, x):
-        out = self.fc1(x)
-        out = self.relu(out)
-        out = self.fc2(out)
-        return out
+from model import CatalystOptimizer
 
 # Define the model
 input_size = X_train.shape[1]
-hidden_size = 64
-output_size = len(label_encoder.classes_)  # Number of unique catalyst classes
+hidden_size = 128 # Increased from 64
+output_size = len(label_encoder.classes_)
 model = CatalystOptimizer(input_size, hidden_size, output_size)
 
 # Define the loss function and optimizer
@@ -92,13 +91,13 @@ optimizer = optim.Adam(model.parameters(), lr=0.001)
 
 # Step 3: Training
 # Convert data to PyTorch tensors
-X_train_tensor = torch.tensor(X_train.toarray(), dtype=torch.float32)  # Use .toarray() if X_train is sparse
+X_train_tensor = torch.tensor(X_train.toarray(), dtype=torch.float32)
 y_train_tensor = torch.tensor(y_train, dtype=torch.long)
-X_val_tensor = torch.tensor(X_val.toarray(), dtype=torch.float32)  # Use .toarray() if X_val is sparse
+X_val_tensor = torch.tensor(X_val.toarray(), dtype=torch.float32)
 y_val_tensor = torch.tensor(y_val, dtype=torch.long)
 
 # Training loop
-num_epochs = 100
+num_epochs = 200 # Increased from 100
 for epoch in range(num_epochs):
     model.train()
     optimizer.zero_grad()
@@ -106,14 +105,20 @@ for epoch in range(num_epochs):
     loss = criterion(outputs, y_train_tensor)
     loss.backward()
     optimizer.step()
-    
+
     # Validation
     model.eval()
     with torch.no_grad():
         val_outputs = model(X_val_tensor)
         val_loss = criterion(val_outputs, y_val_tensor)
-    
-    print(f'Epoch [{epoch+1}/{num_epochs}], Loss: {loss.item():.4f}, Val Loss: {val_loss.item():.4f}')
+
+        # Calculate accuracy
+        _, predicted = torch.max(val_outputs, 1)
+        correct = (predicted == y_val_tensor).sum().item()
+        accuracy = correct / y_val_tensor.size(0)
+
+    if (epoch + 1) % 10 == 0:
+        print(f'Epoch [{epoch+1}/{num_epochs}], Loss: {loss.item():.4f}, Val Loss: {val_loss.item():.4f}, Val Acc: {accuracy:.4f}')
 
 # Save the trained model
 model_save_path = 'catalyst_optimizer_model.pth'
@@ -122,7 +127,12 @@ print(f"Model saved to {model_save_path}")
 
 # Step 4: Inference
 def predict_catalyst(reactant_1, reactant_2, product, temp=None, pressure=None):
-    # Load the saved model
+    # Load the saved model and preprocessors
+    loaded_label_encoder = joblib.load('label_encoder.joblib')
+    loaded_preprocessor = joblib.load('preprocessor.joblib')
+
+    input_size = X_train.shape[1] # Use the same as training
+    output_size = len(loaded_label_encoder.classes_)
     model = CatalystOptimizer(input_size, hidden_size, output_size)
     model.load_state_dict(torch.load(model_save_path))
     model.eval()
@@ -136,68 +146,32 @@ def predict_catalyst(reactant_1, reactant_2, product, temp=None, pressure=None):
         'Pressure': [pressure if pressure is not None else df['Pressure'].mean()]
     })
 
-    # Fill missing values for categorical columns
-    for col in categorical_columns:
-        if col in input_data.columns:
-            input_data[col] = input_data[col].fillna('missing')
-        else:
-            input_data[col] = 'missing'
-    
-    # Add missing columns with default values
-    for col in X.columns:
-        if col not in input_data.columns:
-            if col in numeric_columns:
-                input_data[col] = df[col].mean()  # Fill numeric columns with mean
-            else:
-                input_data[col] = 'missing'  # Fill categorical columns with 'missing'
-    
-    # Ensure the columns are in the same order as during training
-    input_data = input_data[X.columns]
-    
     # Apply preprocessing
-    input_data_preprocessed = preprocessor.transform(input_data)
-    
+    input_data_preprocessed = loaded_preprocessor.transform(input_data)
+
     # Convert to tensor
     input_tensor = torch.tensor(input_data_preprocessed.toarray(), dtype=torch.float32)
-    
+
     # Make prediction
     with torch.no_grad():
         output = model(input_tensor)
         _, predicted = torch.max(output, 1)
-    
+
     # Decode the predicted label back to the original catalyst name
-    predicted_catalyst = label_encoder.inverse_transform([predicted.item()])[0]
-    
-    # Check if notes are available for the predicted catalyst
+    predicted_catalyst = loaded_label_encoder.inverse_transform([predicted.item()])[0]
+
+    # Check if notes are available for the predicted catalyst in the original dataset
     note = df[df['Best_Catalyst'] == predicted_catalyst]['Notes'].values
     note = note[0] if len(note) > 0 else "No specific note available."
-    
+
     return {
         'Optimal Catalyst': predicted_catalyst,
         'Note': note
     }
 
-# Ask for user input
-def get_user_input():
-    print("Please provide the following inputs:")
-    reactant_1 = input("Reactant 1: ")
-    reactant_2 = input("Reactant 2: ")
-    product = input("Product: ")
-    temp = input("Temperature (optional, press Enter to skip): ")
-    pressure = input("Pressure (optional, press Enter to skip): ")
-
-    # Convert temperature and pressure to float if provided
-    temp = float(temp) if temp else None
-    pressure = float(pressure) if pressure else None
-
-    return reactant_1, reactant_2, product, temp, pressure
-
 # Main program
 if __name__ == "__main__":
-    # Ask for user input
-    reactant_1, reactant_2, product, temp, pressure = get_user_input()
-
-    # Make prediction
-    result = predict_catalyst(reactant_1, reactant_2, product, temp, pressure)
-    print("\nPrediction Result:")
-    print(result)
+    # Test prediction
+    print("\nTesting prediction with sample input...")
+    sample_res = predict_catalyst("H2", "Ethylene", "Ethane", 25.0, 1.0)
+    print(sample_res)
